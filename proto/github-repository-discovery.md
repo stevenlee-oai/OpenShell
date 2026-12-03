@@ -3,11 +3,15 @@
 **Proposal for [#6188](https://github.com/ai-openshell/openshell/issues/6188).**
 The API changes below are for discussion and are not implemented.
 
-A controller needs to find new installations and repositories after the App
-owner stores the signing key in OpenShell. Let the controller request a
-[short-lived App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app).
-OpenShell signs locally and keeps the private key. The controller makes all
-GitHub discovery requests.
+**This is an optional follow-up for our controller's Credential Design 1.0.**
+We can proceed with the existing `RevealSecret` RPC if the operator accepts
+that the App's private key enters controller memory. Enabling `enable_secret_reveal`
+lets direct mTLS operators read Workspace Secret values. Our controller can
+then retrieve the key and sign a [short-lived App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app).
+
+The proposed `IssueGitHubAppJwt` would keep the key in OpenShell during
+discovery and let reveal stay disabled. In both flows, the controller handles
+GitHub discovery and has authority to act as the App.
 
 ## What the key owner grants
 
