@@ -26,6 +26,7 @@ the general refresh allowlist.
 
 ```toml
 [openshell.gateway]
+enable_workspace_secrets = true  # create the Secret and bind it to Provider refresh
 enable_github_repository_discovery = true  # proposed
 enable_secret_reveal = false
 
@@ -53,7 +54,7 @@ message IssueGitHubDiscoveryTokenRequest {
   openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;  // One named workspace.
   string name = 2;  // Workspace Secret holding the App key.
   int64 installation_id = 3;  // Positive GitHub.com installation ID.
-  string client_id = 4;  // Required App client ID, as for Provider refresh.
+  int64 app_id = 4;  // Positive numeric GitHub App ID.
 }
 
 message IssueGitHubDiscoveryTokenResponse {
@@ -77,22 +78,23 @@ The controller supplies the App and installation on each call.
   "workspaceScope": {"workspace": "team"},
   "name": "app-key",
   "installationId": "123",
-  "clientId": "Iv1.example"
+  "appId": "456"
 }
 ```
 
 ## Verify before minting
 
 1. Require the switch, direct operator mTLS and the [named workspace checks](../crates/openshell-server/src/grpc/secret.rs).
-   Construct both URLs from the same ID. Refuse redirects and supplied URLs.
+   Require positive IDs. Build both URLs from `installation_id`. Refuse redirects and supplied URLs.
    Check the mint approval before resolving the key from that Secret record.
-2. Use the [existing signer](../crates/openshell-credential-issuer/src/refresh/github_app.rs)
-   with `client_id` as `iss`. OpenShell fixes all other claims, keeps the key
+2. Pass the decimal App ID (`"456"`) to the [existing signer](../crates/openshell-credential-issuer/src/refresh/github_app.rs)
+   as the JWT issuer (`iss`). OpenShell fixes all other claims, keeps the key
    and sends the JWT only on the two requests above.
 3. [Get the installation for the authenticated App](https://docs.github.com/en/rest/apps/apps#get-an-installation-for-the-authenticated-app).
    GitHub [verifies the signature for the issuer](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app#about-json-web-tokens-jwts).
-   If GitHub echoes `client_id`, require a match. The numeric `app_id` is separate.
-4. Require HTTP 200, matching `id`, `suspended_at: null`, `target_type` of
+   Require the response `app_id` to match the requested App ID and `id` to
+   match the installation ID. Ignore the separate OAuth `client_id`.
+4. Require HTTP 200, `suspended_at: null`, `target_type` of
    `User` or `Organization`, and the installation's `permissions`. Require a
    non-null account with a login, ID and type. Its ID and type must match
    `target_id` and `target_type`. Stop before POST if any check fails.
@@ -138,7 +140,8 @@ This RPC cannot list them.
 
 - Verify no outbound call with discovery off, an ordinary admin, a reveal-only
   Secret or the wrong mint URL. Check same-named Secrets across workspaces.
-- Accept an authenticated lookup without the optional `client_id` echo.
+- Verify `iss` is `"456"`. Accept matching IDs whether GitHub omits `client_id`
+  or returns a different OAuth identifier. Reject a missing or mismatched `app_id`.
   Verify no POST on lookup failure, suspension, enterprise or unknown target,
   identity mismatch, redirect, key replacement or approval withdrawal.
   Reject missing or extra token permissions. Check redaction and failed revocation.
