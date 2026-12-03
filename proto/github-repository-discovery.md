@@ -1,38 +1,47 @@
 # Discover repositories for one GitHub App installation
 
-**For discussion in [#6188](https://github.com/ai-openshell/openshell/issues/6188).**
-The RPC and gateway setting below are proposals. Neither is implemented here.
+**Proposal for [#6188](https://github.com/ai-openshell/openshell/issues/6188).**
+The gateway does not implement this RPC or setting.
 
-An operator wants to select `acme/site` by name. The GitHub App Provider needs
-its numeric ID. Let the operator's controller obtain one installation token,
-list repositories at GitHub, then revoke the token. The App key stays in
-OpenShell. Only GitHub receives the App JWT.
+An operator wants to give an agent write access to `acme/site`. The controller
+needs the repository ID and the installation's current permissions. OpenShell
+can return the installation details and one token with only `metadata: read`.
+The controller lists repositories at GitHub, then revokes the token.
 
-## Approve an installation
+## Who authorizes each request?
 
 [GitHub cannot narrow enterprise-account tokens](https://docs.github.com/en/enterprise-cloud@latest/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
-The token URL alone cannot tell OpenShell which account owns an installation.
-Checking the response would catch an excessive grant only after GitHub issued it.
+OpenShell must verify the installation before asking GitHub to mint. For
+installation `123`, require both approvals before contacting `https://api.github.com`.
 
-I propose an empty-by-default table on the gateway. The operator verifies a
-GitHub.com user or organization installation at setup, for example from a
-verified installation webhook, then records its ID and App client ID.
+| Request | Required approval |
+| --- | --- |
+| `GET /app/installations/123` | The operator invokes the discovery RPC for this Secret and installation, authorizing this exact lookup once. |
+| `POST /app/installations/123/access_tokens` | The live Workspace Secret's `refresh_use.allowed_endpoints` includes this exact normalized URL. |
+
+I propose a gateway switch, off by default. Enable it only if you trust **all
+direct mTLS operators across workspaces** to authorize that GET and receive
+discovery results. The mint URL alone grants no lookup. Keep the GET out of
+the general refresh allowlist.
 
 ```toml
-[openshell.gateway.github_discovery_installations]
-"123" = "Iv1.example"
+[openshell.gateway]
+enable_github_repository_discovery = true  # proposed
+enable_secret_reveal = false
+
+[openshell.gateway.mtls_auth]
+operator_enabled = true
 ```
 
-This costs one configuration entry per installation. It lets OpenShell reject
-unknown targets before signing without sending the JWT to another endpoint.
-The Workspace Secret must still allow the exact token URL. An entry approved
-when the Secret was created is sufficient.
+Approving the mint URL at Secret creation works today. If operators can later
+edit the list, removing that URL blocks subsequent discovery calls.
 
-## Request one token
+## Proposed API
 
 Add this method to the [OpenShell service](openshell.proto).
 
 ```protobuf
+// Authorize one GitHub App installation lookup and, if verified, one mint.
 rpc IssueGitHubDiscoveryToken(IssueGitHubDiscoveryTokenRequest)
     returns (IssueGitHubDiscoveryTokenResponse) {
   option (openshell.options.v1.authorization) = { auth_mode: "operator" audit: "other" };
@@ -41,76 +50,100 @@ rpc IssueGitHubDiscoveryToken(IssueGitHubDiscoveryTokenRequest)
 
 ```protobuf
 message IssueGitHubDiscoveryTokenRequest {
-  // Require one named workspace.
-  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;  // One named workspace.
   string name = 2;  // Workspace Secret holding the App key.
   int64 installation_id = 3;  // Positive GitHub.com installation ID.
+  string client_id = 4;  // Required App client ID, as for Provider refresh.
 }
 
 message IssueGitHubDiscoveryTokenResponse {
+  // From the POST. The token has only metadata read permission.
   string token = 1 [(openshell.options.v1.secret) = true];
   google.protobuf.Timestamp expiration_time = 2;
+
+  // From the GET. These describe the installation at lookup time.
+  int64 installation_id = 3;
+  int64 account_id = 4;
+  string account_type = 5;
+  string account_login = 6;
+  map<string, string> installation_permissions = 7;
 }
 ```
 
-For example, the controller sends this request with `enable_secret_reveal` off.
+The controller supplies the App and installation on each call.
 
 ```json
-{"workspaceScope":{"workspace":"team"},"name":"app-key","installationId":"123"}
+{
+  "workspaceScope": {"workspace": "team"},
+  "name": "app-key",
+  "installationId": "123",
+  "clientId": "Iv1.example"
+}
 ```
 
-1. The gateway requires direct operator mTLS and checks the named workspace as
-   in the [Secret handler](../crates/openshell-server/src/grpc/secret.rs).
-   Workspace admin or Provider write access alone is insufficient.
-2. Look up installation `123` in the table. On every call, require the live
-   Secret's `refresh_use.allowed_endpoints` to include
-   `https://api.github.com/app/installations/123/access_tokens`. Match the
-   normalized URL exactly. Reject missing approvals before reading the key.
-3. Resolve the key using the ID and handle from that same Secret record.
-   The [issuer's GitHub App signer](../crates/openshell-credential-issuer/src/refresh/github_app.rs)
-   sets `iss` to the configured client ID and fixes the remaining claims.
-   POST only to that URL, without redirects.
-   Send exactly `{"permissions":{"metadata":"read"}}`. Omitting both repository
-   filters covers the installation's repositories. Omitting permissions would
+## Verify before minting
+
+1. Require the switch, direct operator mTLS and the [named workspace checks](../crates/openshell-server/src/grpc/secret.rs).
+   Construct both URLs from the same ID. Refuse redirects and supplied URLs.
+   Check the mint approval before resolving the key from that Secret record.
+2. Use the [existing signer](../crates/openshell-credential-issuer/src/refresh/github_app.rs)
+   with `client_id` as `iss`. OpenShell fixes all other claims, keeps the key
+   and sends the JWT only on the two requests above.
+3. [Get the installation for the authenticated App](https://docs.github.com/en/rest/apps/apps#get-an-installation-for-the-authenticated-app).
+   GitHub [verifies the signature for the issuer](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app#about-json-web-tokens-jwts).
+   If GitHub echoes `client_id`, require a match. The numeric `app_id` is separate.
+4. Require HTTP 200, matching `id`, `suspended_at: null`, `target_type` of
+   `User` or `Organization`, and the installation's `permissions`. Require a
+   non-null account with a login, ID and type. Its ID and type must match
+   `target_id` and `target_type`. Stop before POST if any check fails.
+5. Recheck the same live Secret, key and mint approval. POST exactly
+   `{"permissions":{"metadata":"read"}}`. Omitting repository filters covers
+   the installation's repositories. Omitting permissions would
    [request the full grant](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
-4. The existing Provider parser ignores returned permissions. For discovery,
-   require HTTP 201, a usable token, its actual future expiry within an hour,
-   and a `permissions` object equal to `{"metadata":"read"}`. Reject missing,
-   ambiguous or extra grants, including unknown keys. Never broaden the request.
-   On failure, return an error. If a usable token arrived, first try to revoke
-   it at GitHub using only that token, without redirects.
+6. Require HTTP 201, a usable token, its actual future expiry within an hour
+   and returned `permissions` equal to `{"metadata":"read"}`. Reject missing,
+   ambiguous or extra grants. On failure, try to revoke any usable token
+   and return an error. Never retry with broader permissions. Only on success
+   return the token and expiry alongside the installation details from the GET.
 
-Audit caller, workspace, Secret, installation and outcome. Exclude credentials
-and raw GitHub bodies from logs, errors and interceptors. Never persist or
-refresh the discovery token, create a Provider for it or send it to a sandbox.
+Audit caller, workspace, Secret, App, installation and outcome. Keep credentials
+and raw responses out of logs, errors and interceptors. Never persist or refresh
+the discovery token, attach it to a Provider or send it to a sandbox.
 
-## Select repositories
+## What the controller authorizes
 
-The controller pages [`GET /installation/repositories`](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)
-on `https://api.github.com`, following same-origin next links. It keeps `id` and
-`full_name` and calls [`DELETE /installation/token`](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token)
-with the token even if paging fails.
+Check the expected installation and account IDs. Page
+[`GET /installation/repositories`](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)
+using same-origin next links. Keep repository IDs and names. Call
+[`DELETE /installation/token`](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token)
+with the token even if verification or paging fails.
 
-After authorizing the selection, the controller passes only the ID of
-`acme/site` to the [ordinary Provider](../providers/github-app.yaml). Its
-refresh still requires 1–500 distinct positive IDs and explicit permissions.
+At grant time, check repository membership, current installation permissions
+and the caller's authority. For example, `contents: read` rules out writing
+files. With `contents: write`, the controller must still authorize writes to
+`acme/site`. Give the [ordinary Provider](../providers/github-app.yaml) only
+the approved IDs and permissions. It still requires 1–500 distinct positive
+IDs and explicit permissions.
 
-The bearer works until revocation or expiry. [Metadata read](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-metadata)
-also exposes information such as collaborators. If that is too broad, OpenShell
-could page and revoke internally and return only IDs and names.
+The token works until revocation or expiry. [Metadata read](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-metadata)
+also exposes collaborators. If that is too broad, OpenShell could page and
+revoke internally and return only the selected metadata.
 
-The operator must know the installation ID. Finding installations after
-handing over the key would require separate approval for the App-authenticated
-`GET /app/installations`. This RPC cannot do that.
+A fresh lookup finds new repositories in a known installation. Finding **new
+installations** after handing over the key would require separate approval for
+[`GET /app/installations`](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app).
+This RPC cannot list them.
 
 ## Checks for an implementation
 
-- Deny nonoperators, unknown installations and reveal-only Secrets before
-  contacting GitHub. Give two workspaces an `app-key`. Only the one that
-  allows the exact installation URL should reach GitHub.
-- Capture the exact POST at a test server. Reject redirects, invalid expiry,
-  missing permissions and extra grants. Check redaction and failed revocation.
-- With reveal off and an App that can read private contents, use `per_page=1`.
-  Verify two pages, denial on an ordinary private source file and rejection
-  after revocation. Add a repository and repeat. Verify the new ID appears,
-  the sandbox retains only its original grant and Provider refresh rejects empty IDs.
+- Verify no outbound call with discovery off, an ordinary admin, a reveal-only
+  Secret or the wrong mint URL. Check same-named Secrets across workspaces.
+- Accept an authenticated lookup without the optional `client_id` echo.
+  Verify no POST on lookup failure, suspension, enterprise or unknown target,
+  identity mismatch, redirect, key replacement or approval withdrawal.
+  Reject missing or extra token permissions. Check redaction and failed revocation.
+- With reveal off and a write-capable installation, verify the returned account
+  and write permission. Page two private repositories with `per_page=1`. Prove
+  the token cannot read a private source file and fails after revocation.
+  Add a repository and repeat. The sandbox grant must stay unchanged and
+  ordinary Provider refresh must still reject empty IDs.
